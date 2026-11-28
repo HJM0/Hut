@@ -1,152 +1,221 @@
-import json
 import os
-import uuid
-from pathlib import Path
+import json
+import time
+import sqlite3
+from contextlib import contextmanager
 
-from anthropic import AsyncAnthropic
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+import httpx
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.responses import StreamingResponse, FileResponse
+from pydantic import BaseModel
+from dotenv import load_dotenv
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_FILE = BASE_DIR / "stories.json"
+load_dotenv()
 
-MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
-MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "1500"))
-MAX_HISTORY = 40  # số tin nhắn gần nhất gửi lên model
+# --- CẤU HÌNH ---
+DB_PATH = os.getenv("DB_PATH", "storybox.db")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+# Lấy model mặc định từ env, nếu không có thì dùng bản sonnet mới nhất
+MODEL = os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022")
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1500"))
+HISTORY_BUDGET = 20000
 
-app = FastAPI()
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS stories(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  genre TEXT, pov TEXT, tense TEXT, style TEXT,
+  created_at REAL
+);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  story_id INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_msg_story ON messages(story_id, id);
+"""
 
-stories: dict[str, dict] = {}
-active: set[str] = set()  # truyện đang được sinh nội dung
-_client: AsyncAnthropic | None = None
-
-
-def get_client() -> AsyncAnthropic:
-    global _client
-    if _client is None:
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            raise RuntimeError("Chưa đặt biến môi trường ANTHROPIC_API_KEY")
-        _client = AsyncAnthropic()
-    return _client
-
-
-def load_stories() -> None:
-    if not DATA_FILE.exists():
-        return
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
     try:
-        data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            stories.update(data)
-    except (OSError, json.JSONDecodeError):
-        print("Cảnh báo: không đọc được stories.json, bắt đầu với dữ liệu rỗng")
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
 
+with db() as c:
+    c.executescript(SCHEMA)
 
-def save_stories() -> None:
-    tmp = DATA_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(stories, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(DATA_FILE)
+app = FastAPI(title="StoryBox")
 
-
-load_stories()
-
-
+# --- MODELS ---
 class StoryIn(BaseModel):
-    title: str = Field("Truyện không tên", max_length=200)
-    genre: str = Field("", max_length=200)
-    pov: str = Field("", max_length=100)
-    tense: str = Field("", max_length=100)
-    style: str = Field("", max_length=300)
-    language: str = Field("tiếng Việt", max_length=50)
-
+    title: str = "Truyện không tên"
+    genre: str = ""
+    pov: str = ""
+    tense: str = ""
+    style: str = ""
 
 class ChatIn(BaseModel):
-    story_id: str = Field(max_length=64)
-    message: str = Field(min_length=1, max_length=8000)
+    story_id: int
+    message: str
 
+# --- PROMPT CHO CLAUDE ---
+def build_system_prompt(story: dict) -> str:
+    return f"""Bạn là một tiểu thuyết gia chuyên nghiệp, viết bằng tiếng Việt.
 
-def build_system_prompt(s: dict) -> str:
-    return (
-        "Bạn là cộng sự viết truyện. "
-        f"Thể loại: {s['genre']}. Ngôi kể: {s['pov']}. Thì: {s['tense']}. "
-        f"Văn phong: {s['style']}. Ngôn ngữ: {s['language']}. "
-        "Khi người dùng đưa ý tưởng hoặc hướng đi, hãy viết tiếp truyện thành văn xuôi, "
-        "giữ nhất quán nhân vật, bối cảnh, mạch truyện và giọng văn đã có. "
-        "Chỉ viết phần truyện, không thêm lời giải thích, trừ khi người dùng hỏi trực tiếp."
-    )
+HỒ SƠ TRUYỆN
+- Tựa đề: {story.get('title') or '(chưa đặt)'}
+- Thể loại: {story.get('genre') or 'tự do'}
+- Ngôi kể: {story.get('pov') or 'ngôi thứ ba'}
+- Thì: {story.get('tense') or 'quá khứ'}
+- Văn phong: {story.get('style') or 'giàu hình ảnh'}
 
+QUY TẮC BẮT BUỘC
+- Viết tiếp mạch truyện đúng từ điểm dừng của đoạn hội thoại trước.
+- Tuyệt đối KHÔNG mở bài, KHÔNG tóm tắt lại, KHÔNG kết luận, KHÔNG giải thích.
+- KHÔNG nhắc tới người dùng, KHÔNG hỏi lại, KHÔNG đề nghị giúp đỡ.
+- Chi tiết giác quan cụ thể, hành động cụ thể, thoại có cá tính.
+- Nếu người dùng đưa chỉ đạo (vd: "chuyển sang cảnh chiến đấu"), hãy viết thẳng cảnh đó, không bình luận.
+"""
 
-def history_window(messages: list[dict]) -> list[dict]:
-    start = max(0, len(messages) - MAX_HISTORY)
-    start += start % 2  # tin nhắn của user nằm ở chỉ số chẵn; luôn bắt đầu bằng user
-    return messages[start:]
-
-
-def sse(obj: dict) -> str:
-    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
-
-
+# --- ROUTES ---
 @app.get("/")
-async def index():
-    return FileResponse(BASE_DIR / "index.html")
+def serve_index():
+    return FileResponse("index.html")
 
+@app.get("/api/stories")
+def list_stories():
+    with db() as c:
+        rows = c.execute("SELECT id, title, genre FROM stories ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
 
 @app.post("/api/stories")
-async def create_story(body: StoryIn):
-    story_id = uuid.uuid4().hex
-    stories[story_id] = {
-        "id": story_id,
-        "title": body.title,
-        "genre": body.genre,
-        "pov": body.pov,
-        "tense": body.tense,
-        "style": body.style,
-        "language": body.language,
-        "messages": [],
-    }
-    save_stories()
-    return {"id": story_id}
+def create_story(s: StoryIn):
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO stories(title, genre, pov, tense, style, created_at) VALUES(?,?,?,?,?,?)",
+            (s.title, s.genre, s.pov, s.tense, s.style, time.time()),
+        )
+        sid = cur.lastrowid
+    return {"id": sid}
 
+@app.get("/api/stories/{sid}")
+def get_story(sid: int):
+    with db() as c:
+        story = c.execute("SELECT * FROM stories WHERE id=?", (sid,)).fetchone()
+        if not story:
+            raise HTTPException(404, "Không tìm thấy truyện")
+        rows = c.execute("SELECT id, role, content FROM messages WHERE story_id=? ORDER BY id", (sid,)).fetchall()
+    return {**dict(story), "messages": [dict(r) for r in rows]}
+
+@app.delete("/api/stories/{sid}")
+def delete_story(sid: int):
+    with db() as c:
+        c.execute("DELETE FROM messages WHERE story_id=?", (sid,))
+        c.execute("DELETE FROM stories WHERE id=?", (sid,))
+    return {"ok": True}
+
+@app.get("/api/stories/{sid}/export")
+def export_story(sid: int):
+    with db() as c:
+        story = c.execute("SELECT * FROM stories WHERE id=?", (sid,)).fetchone()
+        rows = c.execute("SELECT role, content FROM messages WHERE story_id=? ORDER BY id", (sid,)).fetchall()
+    if not story:
+        raise HTTPException(404, "Không tìm thấy truyện")
+    parts = [f"# {story['title']}\n"]
+    for r in rows:
+        if r["role"] == "assistant":
+            parts.append(r["content"] + "\n")
+    return {"markdown": "\n".join(parts)}
+
+# Hàm gọi Claude API
+async def call_claude_stream(system_prompt: str, history: list[dict], user_msg: str):
+    # Claude yêu cầu messages phải bắt đầu bằng user và kết thúc bằng user/assistant xen kẽ
+    # Lịch sử lấy từ DB đã chuẩn format role user/assistant
+    messages = [{"role": m["role"], "content": m["content"]} for m in history]
+    messages.append({"role": "user", "content": user_msg})
+    
+    # Cắt bớt nếu quá dài
+    total_len = sum(len(m["content"]) for m in messages)
+    while total_len > HISTORY_BUDGET and len(messages) > 2:
+        removed = messages.pop(1) # Giữ lại tin đầu tiên
+        total_len -= len(removed["content"])
+
+    headers = {
+        "x-api-key": ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "accept": "text/event-stream"
+    }
+    
+    payload = {
+        "model": MODEL,
+        "max_tokens": MAX_TOKENS,
+        "system": system_prompt,
+        "messages": messages,
+        "stream": True,
+        "temperature": 0.8
+    }
+
+    async with httpx.AsyncClient(timeout=None) as client:
+        async with client.stream("POST", "https://api.anthropic.com/v1/messages", headers=headers, json=payload) as r:
+            if r.status_code != 200:
+                err = (await r.aread()).decode()
+                raise RuntimeError(f"Lỗi API Anthropic: {err}")
+            
+            async for line in r.aiter_lines():
+                if line.startswith("data: "):
+                    data_str = line[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        data = json.loads(data_str)
+                        if data["type"] == "content_block_delta" and "text" in data.get("delta", {}):
+                            yield data["delta"]["text"]
+                    except json.JSONDecodeError:
+                        continue
 
 @app.post("/api/chat")
-async def chat(body: ChatIn):
-    story = stories.get(body.story_id)
-    if story is None:
-        raise HTTPException(status_code=404, detail="Không tìm thấy truyện")
-    if body.story_id in active:
-        raise HTTPException(status_code=409, detail="Truyện này đang được viết, chờ xong rồi gửi tiếp")
+async def chat(inp: ChatIn):
+    with db() as c:
+        story = c.execute("SELECT * FROM stories WHERE id=?", (inp.story_id,)).fetchone()
+        if not story:
+            raise HTTPException(404, "Không tìm thấy truyện")
+        
+        # Lấy lịch sử trước
+        rows = c.execute("SELECT role, content FROM messages WHERE story_id=? ORDER BY id", (inp.story_id,)).fetchall()
+        history = [dict(r) for r in rows]
+        
+        # Lưu tin nhắn mới của user
+        c.execute("INSERT INTO messages(story_id, role, content, created_at) VALUES(?,?,?,?)", (inp.story_id, "user", inp.message, time.time()))
 
-    active.add(body.story_id)
-    story["messages"].append({"role": "user", "content": body.message})
-    system = build_system_prompt(story)
+    sys_prompt = build_system_prompt(dict(story))
 
-    async def event_stream():
-        done = False
-        parts: list[str] = []
+    async def generate():
+        acc = []
         try:
-            async with get_client().messages.stream(
-                model=MODEL,
-                max_tokens=MAX_TOKENS,
-                system=system,
-                messages=history_window(story["messages"]),
-            ) as stream:
-                async for text in stream.text_stream:
-                    parts.append(text)
-                    yield sse({"delta": text})
-            reply = "".join(parts)
-            if reply:
-                story["messages"].append({"role": "assistant", "content": reply})
-                save_stories()
-                done = True
-        except Exception as e:  # noqa: BLE001 - báo lỗi về cho giao diện
-            yield sse({"error": f"{type(e).__name__}: {e}"})
-        finally:
-            if not done:
-                story["messages"].pop()  # bỏ tin nhắn user chưa có phản hồi
-            active.discard(body.story_id)
+            async for chunk in call_claude_stream(sys_prompt, history, inp.message):
+                acc.append(chunk)
+                yield f"data: {json.dumps({'delta': chunk}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+            return
+        
+        full_text = "".join(acc).strip()
+        if full_text:
+            with db() as c:
+                c.execute("INSERT INTO messages(story_id, role, content, created_at) VALUES(?,?,?,?)", (inp.story_id, "assistant", full_text, time.time()))
+        
+        yield f"data: {json.dumps({'done': True})}\n\n"
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return StreamingResponse(generate(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=True)
